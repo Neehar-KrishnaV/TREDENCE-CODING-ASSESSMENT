@@ -1,0 +1,143 @@
+from fastapi import FastAPI
+from pydantic import BaseModel
+from typing import Dict, Any, Callable, Optional
+import uuid
+
+app = FastAPI(title="Minimal Workflow Engine")
+
+# ----------------------
+# In-Memory Stores
+# ----------------------
+GRAPHS: Dict[str, Dict[str, Any]] = {}
+RUNS: Dict[str, Dict[str, Any]] = {}
+TOOLS: Dict[str, Callable] = {}
+
+# ----------------------
+# Tool Registry
+# ----------------------
+def register_tool(name: str, func: Callable):
+    TOOLS[name] = func
+
+# Example tools (rule-based)
+def split_text_tool(state):
+    text = state.get("text", "")
+    state["chunks"] = text.split(".")
+    return state
+
+def summarize_tool(state):
+    summaries = [chunk.strip()[:50] for chunk in state.get("chunks", []) if chunk]
+    state["summaries"] = summaries
+    return state
+
+def merge_tool(state):
+    state["final_summary"] = " ".join(state.get("summaries", []))
+    return state
+
+def refine_tool(state):
+    state["final_summary"] = state.get("final_summary", "")[:120]
+    return state
+
+register_tool("split", split_text_tool)
+register_tool("summarize", summarize_tool)
+register_tool("merge", merge_tool)
+register_tool("refine", refine_tool)
+
+# ----------------------
+# Models
+# ----------------------
+class GraphCreateRequest(BaseModel):
+    nodes: Dict[str, str]        # node_name -> tool_name
+    edges: Dict[str, Any]        # supports branching
+    start_node: str
+
+class GraphRunRequest(BaseModel):
+    graph_id: str
+    initial_state: Dict[str, Any]
+
+# ----------------------
+# Graph Engine
+# ----------------------
+def execute_graph(graph_id: str, initial_state: Dict[str, Any]):
+    graph = GRAPHS[graph_id]
+    nodes = graph["nodes"]
+    edges = graph["edges"]
+    current_node = graph["start_node"]
+
+    state = initial_state
+    logs = []
+
+    while current_node:
+        tool_name = nodes[current_node]
+        tool_fn = TOOLS[tool_name]
+
+        state = tool_fn(state)
+        logs.append(f"Executed {current_node} ({tool_name})")
+
+        # Handle branching / looping
+        edge = edges.get(current_node)
+
+        if isinstance(edge, dict):  # conditional branch
+            condition_key = edge["condition_key"]
+            threshold = edge["threshold"]
+            true_node = edge["true"]
+            false_node = edge.get("false")
+
+            if len(state.get(condition_key, "")) > threshold:
+                current_node = false_node
+            else:
+                current_node = true_node
+        else:
+            current_node = edge
+
+    return state, logs
+
+# ----------------------
+# API Endpoints
+# ----------------------
+@app.post("/graph/create")
+def create_graph(req: GraphCreateRequest):
+    graph_id = str(uuid.uuid4())
+    GRAPHS[graph_id] = req.dict()
+    return {"graph_id": graph_id}
+
+@app.post("/graph/run")
+def run_graph(req: GraphRunRequest):
+    run_id = str(uuid.uuid4())
+    final_state, logs = execute_graph(req.graph_id, req.initial_state)
+
+    RUNS[run_id] = {
+        "state": final_state,
+        "logs": logs
+    }
+    return {"run_id": run_id, "final_state": final_state, "logs": logs}
+
+@app.get("/graph/state/{run_id}")
+def get_run_state(run_id: str):
+    return RUNS.get(run_id, {})
+
+# ----------------------
+# Sample Graph Preloaded
+# ----------------------
+sample_graph_id = str(uuid.uuid4())
+GRAPHS[sample_graph_id] = {
+    "nodes": {
+        "split": "split",
+        "summarize": "summarize",
+        "merge": "merge",
+        "refine": "refine",
+    },
+    "edges": {
+        "split": "summarize",
+        "summarize": "merge",
+        "merge": "refine",
+        "refine": None
+    },
+    "start_node": "split"
+}
+
+@app.get("/")
+def root():
+    return {
+        "message": "Workflow Engine Running",
+        "sample_graph_id": sample_graph_id
+    }
